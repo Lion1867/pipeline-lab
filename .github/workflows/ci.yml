@@ -29,6 +29,8 @@ jobs:
   docker:
     needs: lint-test
     runs-on: ubuntu-latest
+    outputs:
+      app-version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,12 +47,18 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }},priority=50
 
+      - name: Set application version
+        id: version
+        env:
+          APP_VERSION: ${{ github.ref_type == 'tag' && steps.meta.outputs.version || github.sha }}
+        run: printf 'value=%s\n' "$APP_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: app
           load: true
-          build-args: APP_VERSION=${{ github.ref_type == 'tag' && steps.meta.outputs.version || github.sha }}
+          build-args: APP_VERSION=${{ steps.version.outputs.value }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -74,3 +82,42 @@ jobs:
           while IFS= read -r tag; do
             docker push "$tag"
           done <<< "$IMAGE_TAGS"
+
+  smoke:
+    needs: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    env:
+      IMAGE: ghcr.io/lion1867/pipeline-lab:sha-${{ github.sha }}
+      EXPECTED_VERSION: ${{ needs.docker.outputs.app-version }}
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Start published image
+        id: start
+        run: |
+          docker pull "$IMAGE"
+          docker run -d --name smoke-app -p 8000:8000 "$IMAGE"
+
+      - name: Check health and version
+        shell: bash
+        run: |
+          health=$(curl --fail --silent --show-error --retry 5 --retry-connrefused \
+            --retry-delay 2 --max-time 5 http://localhost:8000/health)
+          printf '%s\n' "$health"
+          jq -e '.status == "ok"' <<< "$health" > /dev/null
+
+          response=$(curl --fail --silent --show-error --max-time 5 http://localhost:8000/)
+          printf 'Expected version: %s\n%s\n' "$EXPECTED_VERSION" "$response"
+          jq -e --arg expected "$EXPECTED_VERSION" '.version == $expected' <<< "$response" > /dev/null
+
+      - name: Remove smoke container
+        if: always() && steps.start.outcome == 'success'
+        run: docker rm -f smoke-app
