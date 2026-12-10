@@ -109,7 +109,7 @@ jobs:
       - name: Check health and version
         shell: bash
         run: |
-          health=$(curl --fail --silent --show-error --retry 5 --retry-connrefused \
+          health=$(curl --fail --silent --show-error --retry 5 --retry-all-errors \
             --retry-delay 2 --max-time 5 http://localhost:8000/health)
           printf '%s\n' "$health"
           jq -e '.status == "ok"' <<< "$health" > /dev/null
